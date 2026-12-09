@@ -1,3 +1,5 @@
+import pandas as pd
+
 from sdgx.exceptions import SynthesizerInitError
 from sdgx.models.base import SynthesizerModel
 from sdgx.utils import logger
@@ -34,6 +36,11 @@ class LLMBaseModel(SynthesizerModel):
     _metadata = None
     """
     the metadata.
+    """
+
+    _raw_data = None
+    """
+    the raw data DataFrame (when fitted with raw data or dataloader).
     """
 
     off_table_features = []
@@ -86,14 +93,132 @@ class LLMBaseModel(SynthesizerModel):
         if self.use_dataloader == self.use_raw_data == True:
             raise SynthesizerInitError("Duplicate data access type found.")
 
-    def _form_columns_description(self):
-        """
-        We believe that giving information about a column helps improve data quality.
+    def _describe_column_tags(self, column: str) -> list[str]:
+        """Return human-readable type tags for a column from metadata or raw_data."""
+        tags: list[str] = []
+        if self._metadata is not None:
+            for tag in self._metadata.query(column):
+                label = tag.removesuffix("_columns") if tag.endswith("_columns") else tag
+                if label not in tags:
+                    tags.append(label)
+        if not tags and self._raw_data is not None and column in self._raw_data.columns:
+            dtype = self._raw_data[column].dtype
+            if pd.api.types.is_bool_dtype(dtype):
+                tags.append("bool")
+            elif pd.api.types.is_integer_dtype(dtype):
+                tags.append("int")
+            elif pd.api.types.is_float_dtype(dtype):
+                tags.append("float")
+            elif pd.api.types.is_datetime64_any_dtype(dtype):
+                tags.append("datetime")
+            else:
+                tags.append("discrete")
+        return tags or ["unknown"]
 
-        Currently, we leave this function to Good First Issue until March 2024, if unclaimed we will implement it quickly.
-        """
+    def _describe_column_stats(self, column: str, tags: list[str]) -> list[str]:
+        """Return statistical/format details for a single column."""
+        details: list[str] = []
+        if self._metadata is not None:
+            if column in getattr(self._metadata, "primary_keys", set()):
+                details.append("primary_key=True")
+            dt_fmt = getattr(self._metadata, "datetime_format", {}).get(column)
+            if dt_fmt:
+                details.append(f"datetime_format={dt_fmt}")
+            num_fmt = getattr(self._metadata, "numeric_format", {}).get(column)
+            if num_fmt:
+                details.append(f"numeric_format={num_fmt}")
 
-        raise NotImplementedError
+        if self._raw_data is None or column not in self._raw_data.columns:
+            return details
+
+        raw_series = self._raw_data[column]
+        missing_count = int(raw_series.isna().sum())
+        if missing_count > 0:
+            details.append(f"missing={missing_count}/{len(raw_series)}")
+
+        series = raw_series.dropna()
+        if series.empty:
+            details.append("all values missing")
+            return details
+
+        if "id" in tags:
+            details.append(f"unique_count={series.nunique()}")
+            details.append(f"example={series.iloc[0]!r}")
+            if not ("int" in tags or "float" in tags or "datetime" in tags):
+                return details
+
+        if "datetime" in tags or pd.api.types.is_datetime64_any_dtype(series):
+            dt_series = (
+                series
+                if pd.api.types.is_datetime64_any_dtype(series)
+                else pd.to_datetime(series, errors="coerce").dropna()
+            )
+            if not dt_series.empty:
+                details.append(f"start={dt_series.min()}")
+                details.append(f"end={dt_series.max()}")
+            return details
+
+        if "bool" in tags or pd.api.types.is_bool_dtype(series):
+            counts = series.value_counts().to_dict()
+            details.append(f"value_counts={counts}")
+            return details
+
+        if (
+            "int" in tags
+            or "float" in tags
+            or (pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series))
+        ):
+            numeric_series = pd.to_numeric(series, errors="coerce").dropna()
+            if not numeric_series.empty:
+                details.append(f"min={numeric_series.min():.4g}")
+                details.append(f"max={numeric_series.max():.4g}")
+                details.append(f"mean={numeric_series.mean():.4g}")
+                if len(numeric_series) > 1:
+                    details.append(f"std={numeric_series.std():.4g}")
+                q25, q50, q75 = numeric_series.quantile([0.25, 0.5, 0.75])
+                details.append(f"quartiles(25%/50%/75%)=({q25:.4g}, {q50:.4g}, {q75:.4g})")
+            return details
+
+        # Categorical / discrete / text fallback
+        nunique = int(series.nunique())
+        details.append(f"unique_count={nunique}")
+        top_values = series.value_counts().head(10).index.tolist()
+        if nunique <= 10:
+            details.append(f"categories={top_values}")
+        else:
+            details.append(f"top_categories={top_values}")
+        return details
+
+    def _form_columns_description(self) -> str:
+        """
+        Form a text description of each column (type, range/distribution, categories,
+        datetime span/format, or ID info) from raw_data and/or metadata for LLM prompts.
+
+        Returns:
+            str: A formatted column description string, or empty string if unavailable.
+        """
+        if self._metadata is None and self._raw_data is None:
+            logger.info("No metadata or raw_data available for column descriptions.")
+            return ""
+
+        columns = list(self.columns) if self.columns else []
+        if not columns and self._metadata is not None:
+            columns = list(self._metadata.column_list)
+        if not columns and self._raw_data is not None:
+            columns = list(self._raw_data.columns)
+
+        if not columns:
+            return ""
+
+        lines = ["\nColumn descriptions:"]
+        for col in columns:
+            tags = self._describe_column_tags(col)
+            details = self._describe_column_stats(col, tags)
+            type_str = ", ".join(tags)
+            detail_str = f" ({'; '.join(details)})" if details else ""
+            lines.append(f"- {col}: type={type_str}{detail_str}")
+
+        return "\n".join(lines) + "\n"
 
     def _form_message_with_offtable_features(self):
         """

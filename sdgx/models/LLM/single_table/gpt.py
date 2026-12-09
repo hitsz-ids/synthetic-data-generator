@@ -234,6 +234,7 @@ class SingleTableGPTModel(LLMBaseModel):
         """
         logger.info("Fitting model with metadata...")
         self.use_metadata = True
+        self._raw_data = None
         self._metadata = metadata
         self.columns = list(metadata.column_list)
         logger.info("Fitting model with metadata... Finished.")
@@ -256,6 +257,7 @@ class SingleTableGPTModel(LLMBaseModel):
             train_data = train_data.load_all()
         if not self.columns:
             self.columns = list(train_data.columns)
+        self._raw_data = train_data
         # get metadata if no metadata
         if not self._metadata:
             self._metadata = Metadata.from_dataframe(train_data)
@@ -317,6 +319,9 @@ class SingleTableGPTModel(LLMBaseModel):
 
         # add dataset description
         message = message + self._form_dataset_description()
+
+        # add column descriptions
+        message = message + self._form_columns_description()
 
         # add off-table features
         message = message + self._form_message_with_offtable_features()
@@ -422,6 +427,7 @@ class SingleTableGPTModel(LLMBaseModel):
         )
         # Add information about the table data generation task
         message = message + str(self.columns) + ". \n"  # Add the column information
+        message = message + self._form_columns_description()  # Add column descriptions
         message = (
             message + self._form_message_with_offtable_features()
         )  # Add off-table features information
