@@ -237,3 +237,46 @@ def test_feature_extraction_metadata(
     assert type(message) is str
     # train with metadata with another way
     single_table_gpt_model.fit(metadata=demo_single_table_metadata)
+
+
+def test_form_columns_description_with_raw_data():
+    df = pd.DataFrame(
+        {
+            "user_id": [101, 102, 103, 104],
+            "age": [20, 30, 40, 30],
+            "score": [1.5, 2.5, 3.5, None],
+            "city": ["NYC", "LA", "NYC", "SF"],
+            "joined_at": pd.to_datetime(["2023-01-01", "2023-06-15", "2024-01-01", "2024-06-01"]),
+            "is_active": [True, False, True, True],
+            "empty_col": [None, None, None, None],
+        }
+    )
+    model = SingleTableGPTModel()
+    model.fit(df)
+    desc = model._form_columns_description()
+
+    assert "Column descriptions:" in desc
+    assert "- user_id:" in desc and "unique_count=4" in desc
+    assert "- age:" in desc and "min=20" in desc and "max=40" in desc and "mean=30" in desc
+    assert "- score:" in desc and "missing=1/4" in desc
+    assert "- city:" in desc and "unique_count=3" in desc and "NYC" in desc
+    assert "- joined_at:" in desc and "start=" in desc and "end=" in desc
+    assert "- is_active:" in desc
+    assert "- empty_col:" in desc and "all values missing" in desc
+
+    model._sample_lines = ["age is 20, city is NYC"]
+    msg = model._form_message_with_data(model._sample_lines, 1)
+    assert "Column descriptions:" in msg
+
+
+def test_form_columns_description_with_metadata_only(demo_single_table_metadata: Metadata):
+    model = SingleTableGPTModel()
+    model.fit(metadata=demo_single_table_metadata)
+    desc = model._form_columns_description()
+
+    assert "Column descriptions:" in desc
+    for col in demo_single_table_metadata.column_list:
+        assert f"- {col}:" in desc
+
+    msg = model._form_message_with_metadata(5)
+    assert "Column descriptions:" in msg
